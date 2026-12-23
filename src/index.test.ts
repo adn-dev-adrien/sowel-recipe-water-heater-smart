@@ -2599,6 +2599,215 @@ describe("createInstance", () => {
     handle.stop();
   });
 
+  describe("our own OFF that the relay never applies", () => {
+    // Fresh per test: the harness mutates the binding objects it is given.
+    const bindings = () => [
+      { alias: "state", category: "light_state", value: "OFF" },
+      { alias: "water_temperature", category: "temperature", value: 18 },
+      { alias: "power", category: "power", value: 0 },
+    ];
+    const offs = (h: ReturnType<typeof buildHarness>) =>
+      h.orderCalls.filter((o) => o.value === false).length;
+    // The core accepts the order, the Zigbee frame is lost: nothing changes.
+    const loseOrders = (h: ReturnType<typeof buildHarness>) => {
+      (h.ctx as { dispatchOrder: unknown }).dispatchOrder = async (
+        equipmentId: string,
+        alias: string,
+        value: unknown,
+      ) => {
+        h.orderCalls.push({ equipmentId, alias, value });
+        return { success: true };
+      };
+    };
+
+    it("re-sends OFF instead of latching manual, then takes the load back and says so", async () => {
+      at("2026-08-09T16:00:00");
+      const h = buildHarness({ heaterBindings: bindings() });
+      const handle = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await advance(1);
+      expect(h.state.get("relayOn")).toBe(true);
+
+      loseOrders(h);
+      h.setBinding(HEATER, "water_temperature", 40); // done: the recipe wants OFF
+      await advance(6);
+      expect(offs(h)).toBeGreaterThanOrEqual(1);
+
+      await advance(4); // 60 s confirmation, then the retries
+      expect(offs(h)).toBeGreaterThanOrEqual(3);
+      expect(h.state.get("status")).not.toBe("manual");
+      expect(h.logLines.some((l) => l.includes("manuellement"))).toBe(false);
+      expect(h.logLines.some((l) => l.includes("reste fermé"))).toBe(true);
+      // Taken back as ours, so the OFF keeps being sent rather than abandoned.
+      const before = offs(h);
+      await advance(15);
+      expect(offs(h)).toBeGreaterThan(before);
+      // One episode, one error — not one per cycle.
+      expect(h.logLines.filter((l) => l.includes("reste fermé"))).toHaveLength(1);
+      expect(h.logLines.some((l) => l.includes("(?)"))).toBe(false);
+      handle.stop();
+    });
+
+    it("recovers when a re-sent OFF finally lands", async () => {
+      at("2026-08-09T16:00:00");
+      const h = buildHarness({ heaterBindings: bindings() });
+      const handle = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await advance(1);
+      const obeying = (h.ctx as { dispatchOrder: never }).dispatchOrder;
+      loseOrders(h);
+      h.setBinding(HEATER, "water_temperature", 40);
+      await advance(8);
+      (h.ctx as { dispatchOrder: unknown }).dispatchOrder = obeying; // the retry gets through
+      await advance(3);
+      expect(h.state.get("status")).toBe("off");
+      expect(h.logLines.some((l) => l.includes("manuellement"))).toBe(false);
+      handle.stop();
+    });
+
+    it("still respects a human who switches on after the relay was seen OFF", async () => {
+      at("2026-08-09T16:00:00");
+      const h = buildHarness({ heaterBindings: bindings() });
+      const handle = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await advance(1);
+      h.setBinding(HEATER, "water_temperature", 40);
+      await advance(6); // OFF sent and applied, read back OFF on a later tick
+      expect(h.state.get("relayOn")).toBe(false);
+      const sent = h.orderCalls.length;
+
+      h.setBinding(HEATER, "state", "ON");
+      await advance(3);
+      expect(h.state.get("status")).toBe("manual");
+      expect(h.orderCalls).toHaveLength(sent); // no counter-order
+      handle.stop();
+    });
+
+    it("sends the lost OFF again when disabled before the relay applied it", async () => {
+      at("2026-08-09T16:00:00");
+      const h = buildHarness({ heaterBindings: bindings() });
+      const handle = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await advance(1);
+      loseOrders(h);
+      h.setBinding(HEATER, "water_temperature", 40);
+      while (h.state.get("relayOn")) await advance(1);
+      // Survives a crash too: written on the tick, not only on stop.
+      expect(h.state.get("ownOffUnseen")).toBe(true);
+      const sent = offs(h);
+      (handle.stop as (r?: string) => void)("disable");
+      await advance(0);
+      expect(offs(h)).toBe(sent + 1);
+    });
+
+    it("does not take the relay for a manual ON when re-enabled after a lost OFF", async () => {
+      at("2026-08-09T16:00:00");
+      const h = buildHarness({ heaterBindings: bindings() });
+      const first = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await advance(1);
+      loseOrders(h);
+      (first.stop as (r?: string) => void)("disable");
+      await advance(12); // past the retry window
+      h.setBinding(HEATER, "water_temperature", 40);
+      const sent = offs(h);
+      const second = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await advance(3);
+      expect(h.state.get("status")).not.toBe("manual");
+      expect(offs(h)).toBeGreaterThan(sent);
+      second.stop();
+    });
+
+    it("keeps the max-cycle guard on a heat-up it takes back", async () => {
+      at("2026-08-09T16:00:00");
+      const h = buildHarness({ heaterBindings: bindings() });
+      const handle = createRecipe().createInstance({ ...BASE_PARAMS, maxCycle: "30m" }, h.ctx as never);
+      await advance(1);
+      loseOrders(h);
+      await advance(40); // still cold: the recipe wants heat, only the guard says OFF
+      const sent = offs(h);
+      expect(sent).toBeGreaterThanOrEqual(3);
+      await advance(5);
+      expect(offs(h)).toBeGreaterThan(sent);
+      handle.stop();
+    });
+
+    it("cuts an ON that lands after the recipe was disabled", async () => {
+      at("2026-08-09T16:00:00");
+      const h = buildHarness({ heaterBindings: bindings() });
+      let land = (): void => {};
+      (h.ctx as { dispatchOrder: unknown }).dispatchOrder = (
+        equipmentId: string,
+        alias: string,
+        value: unknown,
+      ) => {
+        h.orderCalls.push({ equipmentId, alias, value });
+        return new Promise((resolve) => (land = () => resolve({ success: true })));
+      };
+      const handle = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await advance(1);
+      expect(h.orderCalls).toMatchObject([{ value: true }]);
+      (handle.stop as (r?: string) => void)("disable");
+      land();
+      await advance(0);
+      expect(h.orderCalls).toMatchObject([{ value: true }, { value: false }]);
+      land();
+    });
+
+    it("keeps the unseen-OFF bookkeeping across a restart", async () => {
+      at("2026-08-09T16:00:00");
+      const h = buildHarness({ heaterBindings: bindings() });
+      const first = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await advance(1);
+      loseOrders(h);
+      h.setBinding(HEATER, "water_temperature", 40);
+      await advance(6);
+      first.stop("restart");
+      const sent = offs(h);
+      const second = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await advance(3);
+      expect(offs(h)).toBeGreaterThan(sent);
+      expect(h.state.get("status")).not.toBe("manual");
+      second.stop();
+    });
+  });
+
+  describe("stop(reason)", () => {
+    const run = async (reason: string | undefined, human = false) => {
+      at("2026-08-09T16:00:00");
+      if (human) at("2026-08-09T14:00:00"); // warm, midday: the recipe stays out of it
+      const h = human
+        ? buildHarness()
+        : buildHarness({
+            heaterBindings: [
+              { alias: "state", category: "light_state", value: "OFF" },
+              { alias: "water_temperature", category: "temperature", value: 18 },
+              { alias: "power", category: "power", value: 0 },
+            ],
+          });
+      const handle = createRecipe().createInstance(BASE_PARAMS, h.ctx as never);
+      await advance(1);
+      if (human) {
+        h.setBinding(HEATER, "state", "ON");
+        await advance(3);
+      }
+      const before = h.orderCalls.length;
+      (handle.stop as (r?: string) => void)(reason);
+      await advance(0);
+      return h.orderCalls.slice(before);
+    };
+
+    it("switches off what the recipe closed when disabled or deleted", async () => {
+      expect(await run("disable")).toMatchObject([{ value: false }]);
+      expect(await run("delete")).toMatchObject([{ value: false }]);
+    });
+
+    it("leaves the relay alone for restart, shutdown and unknown reasons", async () => {
+      expect(await run("restart")).toHaveLength(0);
+      expect(await run("shutdown")).toHaveLength(0);
+      expect(await run(undefined)).toHaveLength(0);
+    });
+
+    it("never cuts a manual ON", async () => {
+      expect(await run("disable", true)).toHaveLength(0);
+    });
+  });
+
   // ── 6. Modes ─────────────────────────────────────────────
 
   it("boosts on demand and returns to auto once the tank is full", async () => {

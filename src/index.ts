@@ -251,8 +251,11 @@ interface RecipeContext {
   ): Promise<{ success: boolean; error?: string } | void>;
 }
 
+/** Why the core stops an instance. Absent on cores that do not say. */
+type StopReason = "restart" | "disable" | "delete" | "shutdown";
+
 interface RecipeInstanceHandle {
-  stop(): void;
+  stop(reason?: StopReason): void;
   onAction?(action: string, payload?: Record<string, unknown>): void;
 }
 
@@ -283,6 +286,13 @@ const STARTUP_GRACE_MS = 90_000;
 /** A relay state that disagrees with what we commanded is only treated as a
  *  human action after it has held this long (covers Zigbee round-trip lag). */
 const MANUAL_CONFIRM_MS = 60_000;
+
+/** An ON reading this soon after our own OFF, with the relay never seen OFF in
+ *  between, is a lost frame, not a human: the OFF is re-sent instead.
+ *  shortcut: someone switching on inside this window before the relay ever read
+ *  OFF is overruled; a relay reporting who switched it would lift that. */
+const OWN_OFF_RETRY_WINDOW_MS = 10 * 60 * 1000;
+const OWN_OFF_MAX_RETRIES = 2;
 
 /** How long the "tank is full" latch survives when nothing can corroborate it.
  *  Bounded so a stratified tank (cold probe, hot top) is re-probed instead of
@@ -2221,6 +2231,7 @@ export function createRecipe(): RecipeDefinition {
       // ── Volatile runtime state ────────────────────────────
 
       let stopped = false;
+      let stoppedFor: StopReason | undefined;
       let relayOn = false; // what *we* commanded
       let reason: Reason | null = null;
       let onSince: number | null = null;
@@ -2295,6 +2306,13 @@ export function createRecipe(): RecipeDefinition {
       let lastCapNoticeAt = 0;
       let mismatchSince: number | null = null;
       let manualOn = false;
+      /** When our last OFF was accepted, and whether the relay has read OFF
+       *  since — an OFF the relay never applied is not a human at the switch. */
+      let ownOffAt: number | null = null;
+      let ownOffUnseen = false;
+      let ownOffRetries = 0;
+      /** Start of the heat-up that OFF was meant to end, for the max-cycle guard. */
+      let ownOffOnSince: number | null = null;
 
       let hcEstimateMin = 180;
       let tankFull = false;
@@ -3508,6 +3526,12 @@ export function createRecipe(): RecipeDefinition {
         if (desired !== null && !relayOn) {
           if (s.now - offSince < MIN_OFF_MS) return;
           if (!(await sendRelay("on"))) return;
+          if (stopped) {
+            // Disabled while the order was on its way: stop() had nothing to
+            // release yet, and nobody will drive this load again.
+            if (stoppedFor === "disable" || stoppedFor === "delete") await sendRelay("off");
+            return;
+          }
           relayOn = true;
           reason = desired;
           onSince = s.now;
@@ -3579,7 +3603,15 @@ export function createRecipe(): RecipeDefinition {
               `Fin de plage sans coupure du thermostat — estimation portée à ${hcEstimateMin} min`,
             );
           }
-          if (!(await sendRelay("off"))) return;
+          // Set before the order: the relay may read OFF before it resolves.
+          const before = { ownOffAt, ownOffUnseen };
+          ownOffOnSince = onSince;
+          ownOffAt = s.now;
+          ownOffUnseen = true;
+          if (!(await sendRelay("off"))) {
+            ({ ownOffAt, ownOffUnseen } = before);
+            return;
+          }
           // A whole cycle with the relay closed and no heating-level draw ever
           // seen is a wiring/binding problem, not a hot tank — say so.
           if (powerChannel() && !powerProven && onSince !== null && s.now - onSince > STARTUP_GRACE_MS) {
@@ -3598,7 +3630,8 @@ export function createRecipe(): RecipeDefinition {
           cyclePeakPower = 0;
           cycleHouseholdPeak = 0;
           offSince = s.now;
-          ctx.log(`Chauffe arrêtée (${previous ? REASON_FR[previous] : "?"})`);
+          // No reason: a load taken back after lost OFFs, already reported.
+          if (previous) ctx.log(`Chauffe arrêtée (${REASON_FR[previous]})`);
           return;
         }
 
@@ -3618,6 +3651,11 @@ export function createRecipe(): RecipeDefinition {
         const actual = readRelayState(heaterEq());
         if (actual === null) return;
 
+        if (!actual) {
+          ownOffUnseen = false;
+          ownOffRetries = 0;
+        }
+
         if (actual === relayOn) {
           mismatchSince = null;
           if (manualOn && !actual) {
@@ -3631,7 +3669,37 @@ export function createRecipe(): RecipeDefinition {
         if (s.now - mismatchSince < MANUAL_CONFIRM_MS) return;
         mismatchSince = null;
 
-        if (actual) {
+        if (
+          actual &&
+          ownOffUnseen &&
+          ownOffAt !== null &&
+          s.now - ownOffAt < OWN_OFF_RETRY_WINDOW_MS
+        ) {
+          if (ownOffRetries < OWN_OFF_MAX_RETRIES) {
+            ownOffRetries++;
+            ctx.log(
+              `Le relais n'a pas appliqué l'ordre OFF — renvoi (${ownOffRetries}/${OWN_OFF_MAX_RETRIES})`,
+              "warn",
+            );
+            void sendRelay("off");
+          } else {
+            // Still ON after the retries: the load is running and nobody asked
+            // for it. Take it back as ours (not "manual") so the usual stop
+            // conditions and the max-cycle guard keep sending OFF, and say so.
+            if (ownOffRetries === OWN_OFF_MAX_RETRIES) {
+              ownOffRetries++; // said once, until the relay reads OFF again
+              ctx.log(
+                "Le relais reste fermé malgré nos ordres OFF — chauffe reprise en charge, arrêt renvoyé à chaque cycle",
+                "error",
+              );
+            }
+            relayOn = true;
+            reason = null;
+            // The same heat-up goes on: no min-on hold, and no fresh max-cycle.
+            onSince = Math.min(ownOffOnSince ?? s.now, s.now - MIN_ON_MS);
+            cycleStartedAt = onSince;
+          }
+        } else if (actual) {
           manualOn = true;
           warned.delete("manual-off");
           ctx.log("Chauffe-eau allumé manuellement — la recette n'interfère pas", "warn");
@@ -3974,6 +4042,7 @@ export function createRecipe(): RecipeDefinition {
 
           const desired = enforceMaxCycle(s) ? null : decide(s);
           await apply(desired, s);
+          if (stopped) return; // the state may already be gone
           // After apply(), so the declaration describes the relay as this tick
           // left it rather than as it was found. onGranted() calls evaluate(),
           // so a fresh grant is described on the same pass that opened it.
@@ -4001,6 +4070,7 @@ export function createRecipe(): RecipeDefinition {
           "lastFullCycleAt",
           lastFullCycleAt ? new Date(lastFullCycleAt).toISOString() : null,
         );
+        persistOwnOff();
         ctx.state.set("mode", mode);
         ctx.state.set("powerProven", powerProven);
         ctx.state.set("householdProven", householdProven);
@@ -4009,6 +4079,15 @@ export function createRecipe(): RecipeDefinition {
         ctx.state.set("modelFullC", Math.round(tank.fullC * 10) / 10);
         ctx.state.set("modelDrawWhPerC", tank.drawWhPerC);
         ctx.state.set("modelMinPerDegC", tank.minPerDegC);
+      }
+
+      /** Written with `relayOn` every tick: a crash between the two would make
+       *  our own lost OFF look like a manual ON. */
+      function persistOwnOff(): void {
+        ctx.state.set("ownOffAt", ownOffAt ? new Date(ownOffAt).toISOString() : null);
+        ctx.state.set("ownOffUnseen", ownOffUnseen);
+        ctx.state.set("ownOffRetries", ownOffRetries);
+        ctx.state.set("ownOffOnSince", ownOffOnSince);
       }
 
       function publish(s: Snapshot): void {
@@ -4156,6 +4235,7 @@ export function createRecipe(): RecipeDefinition {
         );
         ctx.state.set("hcEstimateMin", hcEstimateMin);
         ctx.state.set("relayOn", relayOn);
+        persistOwnOff();
         ctx.state.set("onSince", onSince ? new Date(onSince).toISOString() : null);
         ctx.state.set(
           "lastFullCycleAt",
@@ -4182,6 +4262,13 @@ export function createRecipe(): RecipeDefinition {
         onSince = time("onSince");
         if (relayOn && onSince === null) onSince = Date.now();
         cycleStartedAt = relayOn ? onSince : null;
+
+        // Counted from now: the time spent stopped says nothing about who holds
+        // the relay on, and an unwatched heat-up is the worse mistake.
+        ownOffUnseen = ctx.state.get("ownOffUnseen") === true;
+        ownOffAt = ownOffUnseen ? Date.now() : time("ownOffAt");
+        ownOffOnSince = num("ownOffOnSince");
+        ownOffRetries = num("ownOffRetries") ?? 0;
 
         tankFull = ctx.state.get("tankFull") === true;
         tankFullAt = time("tankFullAt");
@@ -4309,8 +4396,9 @@ export function createRecipe(): RecipeDefinition {
       void evaluate();
 
       return {
-        stop(): void {
+        stop(stopReason?: StopReason): void {
           stopped = true;
+          stoppedFor = stopReason;
           clearInterval(ticker);
           for (const u of unsubs) {
             try {
@@ -4330,9 +4418,28 @@ export function createRecipe(): RecipeDefinition {
           }
           claim = null;
           granted = false;
-          // The relay is deliberately left as-is: an instance restart (recipe
-          // update, param edit) must not interrupt a heat-up. `restore()` picks
-          // the cycle back up from persisted state.
+          // The relay is left as-is on restart, shutdown or an unknown reason:
+          // an instance restart (recipe update, param edit) must not interrupt a
+          // heat-up, `restore()` picks the cycle back up. Only when nobody will
+          // drive the load any more do we release what *we* closed (never a
+          // manual ON: `relayOn` is only ever set by our own orders). An OFF
+          // the relay never applied is sent again.
+          if (
+            (stopReason === "disable" || stopReason === "delete") &&
+            (relayOn || ownOffUnseen) &&
+            !manualOn
+          ) {
+            // Remembered: if this one is lost too, a re-enabled recipe must not
+            // take the relay it finds ON for a human's doing.
+            if (relayOn) ownOffOnSince = onSince;
+            ownOffAt = Date.now();
+            ownOffUnseen = true;
+            ownOffRetries = 0;
+            void sendRelay("off");
+            relayOn = false;
+            reason = null;
+            onSince = null;
+          }
           persist();
           ctx.log("Recette arrêtée");
         },
